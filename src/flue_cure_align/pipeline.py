@@ -9,6 +9,10 @@ from flue_cure_align.barn_rack_intake import BarnRackIntakeService, IntakePolicy
 from flue_cure_align.cure_parity_probe import CureParityProbeService, generate_synthetic_curing_samples
 from flue_cure_align.curing_ckpt_wal import CuringCheckpointWalStore
 from flue_cure_align.damper_grad_step import DamperGradStepService
+from flue_cure_align.exhaust_resume_guard import (
+    ExhaustResumeGuardService,
+    ExhaustResumePolicy,
+)
 from flue_cure_align.flue_zone_reduce import FlueZoneReduceService
 from flue_cure_align.leaf_moisture_scale import LeafMoistureScaleService
 from flue_cure_align.scald_drift_gate import CuringCurveRule, ScaldDriftGateService
@@ -17,13 +21,14 @@ from flue_cure_align.scald_drift_gate import CuringCurveRule, ScaldDriftGateServ
 class FlueCurePipeline:
     """Coordinates intake, scaling, fixed-point reduction, drift gating, damper stepping, and WAL."""
 
-    def __init__(self, db_path: str = ":memory:") -> None:
+    def __init__(self, db_path: str = ":memory:", exhaust_resume_policy: ExhaustResumePolicy | None = None) -> None:
         self._store = CuringCheckpointWalStore(db_path=db_path)
         self._intake = BarnRackIntakeService()
         self._scaler = LeafMoistureScaleService()
         self._reducer = FlueZoneReduceService()
         self._drift = ScaldDriftGateService()
         self._damper = DamperGradStepService()
+        self._resume_guard = ExhaustResumeGuardService(exhaust_resume_policy)
         self._probe = CureParityProbeService()
 
     def close(self) -> None:
@@ -45,9 +50,14 @@ class FlueCurePipeline:
         batch_red = self._reducer.reduce_records(scaled_res.records, rule_version=active_rule.rule_version)
         merged_red = self._reducer.merge_states(ckpt.reduction_state, batch_red)
         drift_report = self._drift.evaluate_state(merged_red, active_rule)
+        resume_decision, next_guard = self._resume_guard.evaluate(
+            merged_red, active_rule, drift_report.quarantined_shards, previous=ckpt.exhaust_guard_state,
+        )
 
         next_damper, step_applied, effective_lr = ckpt.damper_state, False, 0.0
-        if apply_step:
+        # While automatic exhaust is suspended, freeze every actuator step so
+        # gated (suspected scald/green-lock) readings cannot move the dampers.
+        if apply_step and resume_decision.automatic_exhaust_enabled:
             grad_acc = self._damper.accumulate_reduction(
                 self._damper.empty_accumulator(active_rule.rule_version),
                 batch_red, active_rule,
@@ -61,6 +71,7 @@ class FlueCurePipeline:
             reduction_state=merged_red, damper_state=next_damper,
             active_samples=intake_res.summary.active_count, masked_samples=intake_res.summary.masked_count,
             quarantined_shards=drift_report.quarantined_shards,
+            exhaust_guard_state=next_guard, exhaust_decision=resume_decision,
         )
         latest = self._store.load_active_checkpoint()
         summaries = self._reducer.summarize_zones(latest.reduction_state)
@@ -74,6 +85,7 @@ class FlueCurePipeline:
             "shard_weights": drift_report.shard_weights,
             "step_applied": step_applied, "effective_lr": round(effective_lr, 6),
             "damper_state": asdict(latest.damper_state),
+            "exhaust_resume": self._serialize_decision(resume_decision, latest.exhaust_guard_state),
             "zones": {z: asdict(summaries[z]) for z in sorted(summaries)},
         }
 
@@ -83,15 +95,54 @@ class FlueCurePipeline:
         lock_ver = ckpt.lock_version if expected_lock_version is None else expected_lock_version
         updated_red = self._reducer.retract_shard(ckpt.reduction_state, shard_id)
         drift_report = self._drift.evaluate_state(updated_red, ckpt.rule)
+        resume_decision, next_guard = self._resume_guard.evaluate(
+            updated_red, ckpt.rule, drift_report.quarantined_shards, previous=ckpt.exhaust_guard_state,
+        )
         receipt = self._store.record_shard_retraction(
             shard_id=shard_id, expected_lock_version=lock_ver, updated_reduction=updated_red,
             damper_state=ckpt.damper_state, quarantined_shards=drift_report.quarantined_shards, reason=reason,
+            exhaust_guard_state=next_guard, exhaust_decision=resume_decision,
         )
         summaries = self._reducer.summarize_zones(updated_red)
         return {
             "shard_id": receipt.shard_id, "rule_version": receipt.rule_version, "lock_version": receipt.lock_version,
             "previous_digest": receipt.previous_digest, "new_digest": receipt.new_digest,
-            "reason": receipt.reason, "zones": {z: asdict(summaries[z]) for z in sorted(summaries)},
+            "reason": receipt.reason,
+            "exhaust_resume": self._serialize_decision(resume_decision, next_guard),
+            "zones": {z: asdict(summaries[z]) for z in sorted(summaries)},
+        }
+
+    @staticmethod
+    def _serialize_decision(decision: Any, guard_state: Any) -> Dict[str, Any]:
+        """Render a resume decision plus its persisted guard state for JSON responses."""
+        return {
+            "mode": decision.mode.value,
+            "automatic_exhaust_enabled": decision.automatic_exhaust_enabled,
+            "blocking_reasons": list(decision.blocking_reasons),
+            "trusted_total_samples": decision.trusted_total_samples,
+            "excluded_quarantined_samples": decision.excluded_quarantined_samples,
+            "min_trusted_samples": decision.min_trusted_samples,
+            "loss_band_ratio": decision.loss_band_ratio,
+            "target_loss_rate": decision.target_loss_rate,
+            "quarantined_shards": list(decision.quarantined_shards),
+            "decided_from_digest": decision.decided_from_digest,
+            "evaluation_count": guard_state.evaluation_count,
+            "suspend_count": guard_state.suspend_count,
+            "last_decision_reason": guard_state.last_decision_reason,
+            "trusted_zones": {
+                zone: {
+                    "trusted_count": basis.trusted_count,
+                    "excluded_count": basis.excluded_count,
+                    "mean_loss_rate": basis.mean_loss_rate,
+                    "mean_dry_bulb_c": basis.mean_dry_bulb_c,
+                    "mean_wet_bulb_c": basis.mean_wet_bulb_c,
+                    "lower_loss_band": basis.lower_loss_band,
+                    "upper_loss_band": basis.upper_loss_band,
+                    "in_loss_band": basis.in_loss_band,
+                    "alert_kind": basis.alert_kind,
+                }
+                for zone, basis in sorted(decision.zone_basis.items())
+            },
         }
 
     def register_rule(self, rule: CuringCurveRule, activate: bool = True) -> Dict[str, Any]:
@@ -113,12 +164,22 @@ class FlueCurePipeline:
     def get_state(self) -> Dict[str, Any]:
         ckpt = self._store.load_active_checkpoint()
         summaries = self._reducer.summarize_zones(ckpt.reduction_state)
+        guard = ckpt.exhaust_guard_state
         return {
             "active_rule_version": ckpt.rule.rule_version, "stage_name": ckpt.rule.stage_name,
             "lock_version": ckpt.lock_version, "watermark_ts": ckpt.watermark_ts,
             "checkpoint_digest": ckpt.canonical_digest, "quarantined_shards": list(ckpt.quarantined_shards),
             "retracted_shards": list(ckpt.reduction_state.retracted_shards),
-            "damper_state": asdict(ckpt.damper_state), "zones": {z: asdict(summaries[z]) for z in sorted(summaries)},
+            "damper_state": asdict(ckpt.damper_state),
+            "exhaust_resume": {
+                "mode": guard.mode.value,
+                "automatic_exhaust_enabled": guard.automatic_exhaust_enabled,
+                "blocking_reasons": list(guard.blocking_reasons),
+                "evaluation_count": guard.evaluation_count,
+                "suspend_count": guard.suspend_count,
+                "last_decision_reason": guard.last_decision_reason,
+            },
+            "zones": {z: asdict(summaries[z]) for z in sorted(summaries)},
         }
 
     def get_audit(self, limit: int = 30) -> Dict[str, Any]:
@@ -127,6 +188,7 @@ class FlueCurePipeline:
             "active_rule_version": snap.active_rule_version, "active_lock_version": snap.active_lock_version,
             "journal_mode": snap.journal_mode, "recent_batches": list(snap.recent_batches),
             "recent_retractions": list(snap.recent_retractions), "registered_rules": list(snap.registered_rules),
+            "recent_exhaust_decisions": list(snap.recent_exhaust_decisions),
         }
 
     def run_demo_scenario(self, base_ts: int = 1700000000) -> Dict[str, Any]:

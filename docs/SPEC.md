@@ -7,6 +7,14 @@
 - **Storage**: Embedded SQLite in WAL mode (`PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, `PRAGMA foreign_keys=ON`).
 - **Memory Complexity**: O(N) streaming chunk processing with bounded per-chunk buffer size (`IntakePolicy.max_chunk_size`) and bounded audit queries (`limit <= 200`).
 
+## 1a. Automatic Exhaust Resume Contract
+
+- **Trusted-only aggregation**: The resume decision is computed from per-zone moisture-loss means that exclude every shard quarantined by `scald_drift_gate`. Gated readings are subtracted via exact `10**9` fixed-point integer algebra and reported as `excluded_count`; they never enter a trusted mean or evidence count.
+- **Deterministic, order-invariant decision**: `ExhaustResumeGuardService.evaluate` is a pure function of the merged `ZoneReductionState` (its canonical digest) plus the quarantine set. A whole-window batch, micro-batches, out-of-order shuffled splits, and shard-grouped partitions that converge to the same reduction state produce identical `mode`, `blocking_reasons`, trusted sample counts, and per-zone basis.
+- **Modes**: `active` (automatic exhaust may step the exhaust damper) or `suspended` (all damper steps are frozen until trusted evidence clears). Block reason codes: `no_active_evidence`, `quarantined_shard_present` (only while trusted evidence is below `min_trusted_samples`), `insufficient_trusted_evidence`, `scald_risk_in_trusted_view`, `green_lock_risk_in_trusted_view`, `zone_loss_out_of_band`.
+- **System-decided resume**: Resume requires no thermal alert in the trusted view, every evidence-bearing zone inside the target-loss band (`target_loss_rate * (1 ± loss_band_ratio)`), and at least `ExhaustResumePolicy.min_trusted_samples` non-quarantined samples. A retained quarantined shard stays on record but stops blocking once evidence is sufficient; any recurring scald/green-lock drift re-suspends immediately.
+- **Persistence & restart**: The guard mode, counters, and last reason are serialized into `zone_checkpoints.exhaust_guard_json`; every evaluation appends an evidence row to `exhaust_decision_log`. Reopening a file-backed database restores the prior disposition and basis. Rule activation/rollback resets the guard for the new generation. Pre-guard databases are migrated in place via `ALTER TABLE`.
+
 ## 2. Numerical Acceptance Criteria
 
 | Property | Requirement |
@@ -24,8 +32,9 @@
 
 - `barn_rules`: Versioned curing curve targets (`target_dry_c`, `target_wet_c`, `target_loss_rate`, scald/green-lock thresholds), `is_active`, and `lock_version`.
 - `cure_batches`: Unique `batch_key` ledger recording `rule_version`, `watermark_ts`, active/masked counts, quarantined shards, and `checkpoint_digest` for idempotent replay.
-- `zone_checkpoints`: Current and historical checkpoints storing serialized exact integer `ZoneReductionState` and `DamperControlState`, guarded by `lock_version` under `BEGIN IMMEDIATE`.
+- `zone_checkpoints`: Current and historical checkpoints storing serialized exact integer `ZoneReductionState`, `DamperControlState`, and `ExhaustGuardState` (`exhaust_guard_json`), guarded by `lock_version` under `BEGIN IMMEDIATE`.
 - `retraction_log`: Append-only audit trail of retracted `shard_id`, `prev_digest`, `new_digest`, and reason.
+- `exhaust_decision_log`: Append-only audit trail of each automatic-exhaust resume/suspend decision: mode, blocking reasons, trusted/excluded sample counts, quarantine set, full per-zone trusted basis, checkpoint digest, and trigger source.
 
 ## 4. CLI Specification
 
@@ -38,9 +47,9 @@
 
 - `GET /healthz` -> `200 OK`: `{"status": "ok", "service": "flue_cure_align", "active_rule_version": int, "lock_version": int}`
 - `GET /routes` -> `200 OK`: `{"routes": [...]}`
-- `POST /api/v1/curing/batches` -> `200 OK` / `400` / `409`: Accepts `batch_key`, `watermark_ts`, `records[]`, optional `apply_step`, `expected_lock_version`.
-- `GET /api/v1/curing/state` -> `200 OK`: Returns active rule version, lock version, watermark, digest, zone summaries, damper targets, and quarantined/retracted shards.
-- `GET /api/v1/curing/audit?limit=30` -> `200 OK`: Returns bounded audit snapshot.
+- `POST /api/v1/curing/batches` -> `200 OK` / `400` / `409`: Accepts `batch_key`, `watermark_ts`, `records[]`, optional `apply_step`, `expected_lock_version`. The response embeds an `exhaust_resume` object (mode, blocking reasons, trusted/excluded counts, per-zone trusted loss basis, and persisted counters). Damper steps are skipped while the mode is `suspended`.
+- `GET /api/v1/curing/state` -> `200 OK`: Returns active rule version, lock version, watermark, digest, zone summaries, damper targets, quarantined/retracted shards, and the current `exhaust_resume` disposition.
+- `GET /api/v1/curing/audit?limit=30` -> `200 OK`: Returns bounded audit snapshot including `recent_exhaust_decisions` with the evidence behind each resume/suspend disposition.
 - `POST /api/v1/curing/rollback` -> `200 OK` / `404` / `409`: Supports registering/activating a new curing curve rule or rolling back to `target_rule_version`.
 - `POST /api/v1/curing/retract` -> `200 OK` / `409`: Retracts `shard_id` from active checkpoint.
 

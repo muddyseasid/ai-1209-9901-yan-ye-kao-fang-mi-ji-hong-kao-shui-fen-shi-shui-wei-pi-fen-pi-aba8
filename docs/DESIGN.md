@@ -25,6 +25,9 @@ flue_zone_reduce (Layer 2a) ──────┐
         │                         ▼
         ├──────────────────► scald_drift_gate (Layer 2b)
         │                         │
+        │                         ▼
+        └──────────────────► exhaust_resume_guard (Layer 2c)
+        │                         │
         ▼                         ▼
 damper_grad_step (Layer 3a) ◄─────┤
         │                         │
@@ -66,6 +69,12 @@ Cross-module imports exclusively reference public `contracts.py`, `service.py`, 
 ### 3.5 Micro-Batch Damper Gradient Alignment & Generational Isolation (`damper_grad_step`)
 - Gradient errors relative to the active curing rule targets are accumulated as exact fixed-point integer sums over active records, ensuring single-record, micro-batch, and full-batch accumulation produce identical mean gradients, L2 norm clipping, and step-decayed updates.
 - Control states and accumulators carry explicit `rule_version` tags. Switching or rolling back a rule discards pending stale accumulators via `reset_for_version` and rejects cross-version steps.
+
+### 3.5a Trusted-Zone Automatic Exhaust Resume Gate (`exhaust_resume_guard`)
+- Suspected scald/green-lock readings are quarantined at shard granularity by `scald_drift_gate`. The resume guard rebuilds each zone's moisture-loss view solely from non-quarantined `shard_contributions`, subtracting gated totals with exact integer algebra so blocked readings contribute zero to the mean and to the evidence count.
+- Because the trusted view is an additive, order-invariant function of the merged fixed-point reduction state, the resume decision is identical for whole-window, micro-batch, out-of-order shuffled, and shard-grouped submissions that converge to the same canonical digest.
+- The guard emits a binary `active`/`suspended` mode with explicit machine-readable blocking reasons and a full per-zone basis (trusted/excluded counts, mean loss, safe band, thermal alert). Suspension freezes every damper step; resume is granted by the system only when the trusted view is alert-free, in-band, and backed by at least `min_trusted_samples` clean samples, so recurring green-lock cannot be missed while exhaust is not held longer than necessary.
+- `ExhaustGuardState` is persisted on every checkpoint and each decision is appended to `exhaust_decision_log`, preserving the last disposition and its evidence across interruptions and process restarts; rule generations each start from a fresh active guard.
 
 ### 3.6 SQLite WAL Checkpointing & Version Propagation (`curing_ckpt_wal`)
 - File-backed stores enable `PRAGMA journal_mode=WAL` and wrap writes in explicit `BEGIN IMMEDIATE` transactions.

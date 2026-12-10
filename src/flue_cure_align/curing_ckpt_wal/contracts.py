@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Tuple
 
 from flue_cure_align.damper_grad_step.contracts import DamperControlState
+from flue_cure_align.exhaust_resume_guard.contracts import ExhaustGuardState
 from flue_cure_align.flue_zone_reduce.contracts import ZoneReductionState
 from flue_cure_align.scald_drift_gate.contracts import CuringCurveRule
 
@@ -27,6 +28,7 @@ class ActiveCheckpointRecord:
     watermark_ts: int
     reduction_state: ZoneReductionState
     damper_state: DamperControlState
+    exhaust_guard_state: ExhaustGuardState
     quarantined_shards: Tuple[str, ...] = field(default_factory=tuple)
     canonical_digest: str = ""
 
@@ -66,3 +68,4 @@ class AuditSnapshot:
     recent_batches: Tuple[dict, ...]
     recent_retractions: Tuple[dict, ...]
     registered_rules: Tuple[dict, ...]
+    recent_exhaust_decisions: Tuple[dict, ...] = field(default_factory=tuple)
